@@ -1,7 +1,9 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from playwright.async_api import async_playwright
+import asyncio
 import re
+import time
 from datetime import datetime, date, timedelta
 from typing import Optional
 
@@ -13,7 +15,17 @@ EMS_URLS = {
     "nick":  "https://uwmadison.emscloudservice.com/web/CustomBrowseEvents.aspx?data=RtFXo1hK2Mh0UPlwkh3Aua7auJ66NvvBNBlUULUwM7vu4XjCwc5WoatHUWdz5pRofwluz9ZmHCNbHsgQ9uEDZjArIem0ShC%2fuM4gJbohNWkNGhzqKkAwrHDWzuEbcQxjHc8CzLweyL05oQ7ToCjKkM5TC%2b639V3qHwqgx1EhbWU%3d",
 }
 FAC_KEY = {"bakke": "Bakke Recreation", "nick": "Nicholas Recreation Center"}
+
+# Each scrape runs a headless Chromium, which needs roughly 200-300 MB. Render's free
+# plan has 512 MB, so two at once runs out of memory. Run one browser at a time.
+BROWSER_SLOTS = asyncio.Semaphore(1)
+
+# (facility, date) -> (fetched_at, events). Entries expire so schedule changes show up,
+# and expired entries are dropped so the cache can't grow forever.
+CACHE_TTL_S = 30 * 60
 _cache: dict = {}
+# (facility, date) -> running scrape, so identical requests share one browser
+_inflight: dict = {}
 
 STEALTH_JS = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
@@ -207,7 +219,7 @@ async def scrape_ems(fac: str, date_str: str) -> list:
 
     captured = []
 
-    async with async_playwright() as pw:
+    async with BROWSER_SLOTS, async_playwright() as pw:
         browser, page = await make_page(pw)
 
         # Capture AJAX/HTML responses that contain schedule data
@@ -256,19 +268,40 @@ async def scrape_ems(fac: str, date_str: str) -> list:
     return best
 
 
+async def _scrape_shared(key):
+    """One scrape per (facility, date) at a time; later identical requests join it."""
+    task = _inflight.get(key)
+    if task is None:
+        task = asyncio.create_task(scrape_ems(*key))
+        _inflight[key] = task
+        task.add_done_callback(lambda _: _inflight.pop(key, None))
+    # shield: a client that disconnects must not cancel the scrape others are waiting on
+    return await asyncio.shield(task)
+
+
+def _save(key, events):
+    now = time.monotonic()
+    for k in [k for k, (t, _) in _cache.items() if now - t > CACHE_TTL_S]:
+        del _cache[k]
+    _cache[key] = (now, events)
+
+
 @app.get("/schedule/{facility}")
 async def get_schedule(facility: str, date: Optional[str] = None):
     if facility not in EMS_URLS:
         raise HTTPException(status_code=404, detail="Unknown facility. Use 'bakke' or 'nick'.")
     date_str = date or datetime.now().strftime("%Y-%m-%d")
-    cached = _cache.get(facility, {}).get(date_str)
-    if cached is not None:
-        return {"facility": facility, "date": date_str, "events": cached, "cached": True}
+    key = (facility, date_str)
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < CACHE_TTL_S:
+        return {"facility": facility, "date": date_str, "events": hit[1], "cached": True}
     try:
-        events = await scrape_ems(facility, date_str)
+        events = await _scrape_shared(key)
     except Exception as e:
+        if hit:  # better an older copy than nothing
+            return {"facility": facility, "date": date_str, "events": hit[1], "cached": True, "stale": True}
         raise HTTPException(status_code=500, detail=f"Scrape failed: {str(e)}")
-    _cache.setdefault(facility, {})[date_str] = events
+    _save(key, events)
     return {"facility": facility, "date": date_str, "events": events, "cached": False}
 
 
@@ -284,7 +317,7 @@ async def debug(facility: str, date: Optional[str] = None):
     target = datetime.strptime(date_str, "%Y-%m-%d").date()
     captured = []
 
-    async with async_playwright() as pw:
+    async with BROWSER_SLOTS, async_playwright() as pw:
         browser, page = await make_page(pw)
 
         async def on_resp(r):
