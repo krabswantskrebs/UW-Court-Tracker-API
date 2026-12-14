@@ -1,3 +1,5 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 playwright==1.47.0
+# Time zone data for zoneinfo (the slim Docker image has none)
+tzdata==2025.2

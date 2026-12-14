@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from playwright.async_api import async_playwright
@@ -6,8 +7,61 @@ import re
 import time
 from datetime import datetime, date, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
-app = FastAPI(title="UW Court Tracker API")
+# Rec Well's days run on Madison time; the server itself runs on UTC
+LOCAL_TZ = ZoneInfo("America/Chicago")
+
+def local_today() -> date:
+    return datetime.now(LOCAL_TZ).date()
+
+
+# Background prefetch: keep today's and tomorrow's schedules for both buildings in the
+# cache, so the app's "next day" button doesn't wait ~40 s for a fresh scrape. Each entry
+# is re-scraped once it's REFRESH_AFTER_S old, well before CACHE_TTL_S, so while the
+# server is awake these never expire. (Render's free plan still sleeps after 15 minutes
+# with no requests; the loop runs again as soon as it wakes.)
+PREFETCH_DAYS = 2              # today + tomorrow
+PREFETCH_CHECK_EVERY_S = 5 * 60
+REFRESH_AFTER_S = 15 * 60
+
+
+async def prefetch_once():
+    today = local_today()
+    for offset in range(PREFETCH_DAYS):            # today first: it's what most people open
+        day = (today + timedelta(days=offset)).strftime("%Y-%m-%d")
+        for fac in EMS_URLS:
+            key = (fac, day)
+            hit = _cache.get(key)
+            if hit and time.monotonic() - hit[0] < REFRESH_AFTER_S:
+                continue
+            try:
+                # Shared with requests: someone asking for this day joins this scrape
+                _save(key, await _scrape_shared(key))
+                print(f"[prefetch] {fac} {day} cached", flush=True)
+            except Exception as e:
+                print(f"[prefetch] {fac} {day} failed: {e}", flush=True)
+
+
+async def prefetch_loop():
+    while True:
+        try:
+            await prefetch_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let one bad run stop the loop
+            print(f"[prefetch] run failed: {e}", flush=True)
+        await asyncio.sleep(PREFETCH_CHECK_EVERY_S)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    task = asyncio.create_task(prefetch_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="UW Court Tracker API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET","DELETE"], allow_headers=["*"])
 
 EMS_URLS = {
@@ -118,7 +172,7 @@ async def navigate_to_date(page, target_date: date, fac: str):
         text = await page.inner_text("body")
         d = parse_page_date(text)
         print(f"[nav] Parsed date from page: {d!r}", flush=True)
-        return d if d else date.today()
+        return d if d else local_today()
 
     async def click_nav(direction: str) -> bool:
         """Click prev (◄) or next (►) day button using multiple strategies."""
@@ -290,7 +344,7 @@ def _save(key, events):
 async def get_schedule(facility: str, date: Optional[str] = None):
     if facility not in EMS_URLS:
         raise HTTPException(status_code=404, detail="Unknown facility. Use 'bakke' or 'nick'.")
-    date_str = date or datetime.now().strftime("%Y-%m-%d")
+    date_str = date or local_today().strftime("%Y-%m-%d")
     key = (facility, date_str)
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < CACHE_TTL_S:
@@ -313,7 +367,7 @@ async def debug(facility: str, date: Optional[str] = None):
     """
     if facility not in EMS_URLS:
         raise HTTPException(status_code=404, detail="Unknown facility")
-    date_str = date or datetime.now().strftime("%Y-%m-%d")
+    date_str = date or local_today().strftime("%Y-%m-%d")
     target = datetime.strptime(date_str, "%Y-%m-%d").date()
     captured = []
 
